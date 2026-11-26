@@ -106,28 +106,47 @@ def check_podcast(rss_url: str, podcast_name: str, state: dict) -> list:
     return new_episodes
 
 
-def check_all(config: dict) -> list:
-    """只负责发现新节目，不写入 state。
-    标记“已处理”必须在 main 中、单集成功写入飞书之后才进行，
-    否则处理失败的节目会被误标为已完成而永久丢失。"""
+def check_all(config: dict, source_errors: list = None) -> list:
+    """检查全部播客，主 RSS 失败时依次尝试备用 RSS。
+
+    只负责发现新节目，不写入 state。标记“已处理”必须在 main 中、
+    单集成功写入飞书之后才进行，否则处理失败的节目会被误标为已完成。
+    source_errors 由调用方传入时，会收集主备源均失败的节目，便于主程序
+    在处理完其他可用源后以失败状态退出，避免 Actions 出现假成功。
+    """
     state = load_state()
     all_new = []
 
     for podcast in config.get("podcasts", []):
         name = podcast.get("name", "未知播客")
-        rss_url = podcast.get("rss_url", "")
-        if not rss_url:
+        rss_urls = []
+        for url in [podcast.get("rss_url", "")] + podcast.get("fallback_rss_urls", []):
+            if url and url not in rss_urls:
+                rss_urls.append(url)
+        if not rss_urls:
             print(f"[跳过] {name}: 无 RSS 地址")
             continue
 
-        print(f"[检查] {name}: {rss_url}")
-        try:
-            new = check_podcast(rss_url, name, state)
-            all_new.extend(new)
-            for eid, ep in new:
-                print(f"  [新] {ep['title'][:50]}")
-        except Exception as e:
-            print(f"  [错误] {name}: {e}")
+        print(f"[检查] {name}")
+        errors = []
+        for index, rss_url in enumerate(rss_urls):
+            source_type = "主源" if index == 0 else f"备用源 {index}"
+            try:
+                new = check_podcast(rss_url, name, state)
+                print(f"  [{source_type}可用] {rss_url}")
+                all_new.extend(new)
+                for eid, ep in new:
+                    print(f"  [新] {ep['title'][:50]}")
+                break
+            except Exception as e:
+                error = f"{source_type}失败: {e}"
+                errors.append(error)
+                print(f"  [错误] {name}: {error}")
+        else:
+            message = f"{name}: 主备 RSS 均不可用（{'；'.join(errors)}）"
+            print(f"  [严重] {message}")
+            if source_errors is not None:
+                source_errors.append(message)
 
     print(f"[完成] 共发现 {len(all_new)} 个新节目")
     return all_new

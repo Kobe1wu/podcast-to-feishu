@@ -40,9 +40,12 @@ def main():
 
     # Step 1: 检查所有播客 RSS
     print("\n📡 Step 1: 检查播客更新")
-    new_episodes = check_all(config)
+    rss_errors = []
+    new_episodes = check_all(config, source_errors=rss_errors)
 
     if not new_episodes:
+        if rss_errors:
+            raise RuntimeError("；".join(rss_errors))
         print("\n✅ 没有新节目，流程结束")
         return
 
@@ -111,6 +114,10 @@ def main():
     print(f"\n{'='*50}")
     print(f"✅ 全部完成! 处理了 {len(new_episodes)} 个新节目")
     print(f"{'='*50}")
+
+    # 可用源的新节目已处理；不可用源保持未处理并令 Actions 标红，等待下轮重试。
+    if rss_errors:
+        raise RuntimeError("；".join(rss_errors))
 
 
 if __name__ == "__main__":

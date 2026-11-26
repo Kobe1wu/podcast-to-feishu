@@ -216,6 +216,41 @@
     "0e41fd4d861073e04a267595e96fe987",
     "52f67828671ce74458d36d02b5f8a281",
     "17e7d515a601f05b515f8792195ea921",
-    "2c49f229d293b9e8e5cf9bf96980e3c2"
-  ]
+    "2c49f229d293b9e8e5cf9bf96980e3c2",
+    "b034b755c71866737d72830e93a461eb",
+    "a3c6cf2abdab3ba86091292aae749364",
+    "e958ec489cbe045451477547b3950e46",
+    "f9c5185fe1b3f8ab0da6a706e85bffc2",
+    "6aea45285d975a66ebaa8157188a46b7",
+    "ea45dc3409adbc46f3d9bfce3f0cd7ec",
+    "8bebb0ba5c290e1f41ea6a17d86b13aa",
+    "3a17c99b48a145ffd1d28ccedee4fabf",
+    "ffe15d70fe9d860595d3d237aede81f6",
+    "707c578cb0b85d799c3a39ed46fb181e",
+    "7e0830163d844b0d70348b09d0b508b8",
+    "2a88aae42b2ea29a73e07dec8dd53bc4",
+    "344812f4b7707977f9945bdb8a032061",
+    "6ff73bbd6c88b1dc86677521e9951541",
+    "6a403ac743e238ace177cf0bbfb200df",
+    "fc54b9d263296e5d50df5f10867cb2e3",
+    "5b8309381a1641fd0f6683c9e7d59d2b",
+    "e9eb4eaf31022321d4c06e5062a03a95",
+    "4087143b0b87f06f65d0aa98b9ee6599",
+    "9edc0390b0bf2a6713d279fbc099997b",
+    "d2dfb63ffb0085ba2ef41759ebd1ce46",
+    "ca8bd7df99c1442b4c9483d9313f6fdc",
+    "189ba5ad2e82974268a34150111c2b95",
+    "30582ee42bb2f5f8d09e4472c19240d0",
+    "fc60bfde3a7ed31064e0eb5c0c731b07",
+    "09252fd65d04c961a3f6896686a8e22b",
+    "f26e63cd6d8f033fcc9f1cce73685372",
+    "78c9cd0e2f8656801e0d418a01e3b4a9",
+    "6e8a3204fe9bfa1be86d60998ff36327"
+  ],
+  "rsshub_migration": {
+    "migrated_at": "2026-11-26T23:50:14+00:00",
+    "legacy_processed_through": "2026-11-15T18:13:56+00:00",
+    "historical_episode_ids_added": 29,
+    "note": "旧 xyzfm 与 RSSHub 的 GUID 不同；仅迁移最后状态更新时间前的单集，之后的新集仍待处理。"
+  }
 }

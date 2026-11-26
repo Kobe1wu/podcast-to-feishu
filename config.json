@@ -2,11 +2,17 @@
   "podcasts": [
     {
       "name": "三点下班",
-      "rss_url": "https://feed.xyzfm.space/tlel9j4tg3eu"
+      "rss_url": "https://rss.traeai.com/rsshub/xiaoyuzhou/podcast/62bd91adf288fd4eae3606ff",
+      "fallback_rss_urls": [
+        "https://rsshub.rssforever.com/xiaoyuzhou/podcast/62bd91adf288fd4eae3606ff"
+      ]
     },
     {
       "name": "The Wanderers 流浪者",
-      "rss_url": "https://feed.xyzfm.space/ukgvfq899txk"
+      "rss_url": "https://rss.traeai.com/rsshub/xiaoyuzhou/podcast/65539db173f6183e975cfccc",
+      "fallback_rss_urls": [
+        "https://rsshub.rssforever.com/xiaoyuzhou/podcast/65539db173f6183e975cfccc"
+      ]
     }
   ]
 }
