@@ -244,6 +244,53 @@ class FeishuClient:
             block.pop("parent_id", None)
         return blocks
 
+    @staticmethod
+    def _build_descendant_payload(blocks, first_level_ids):
+        """把转换结果整理成 descendants 接口要求的形状。
+
+        官方约定：
+        - children_id 只需列出本次挂到父块下的**第一级**子块；
+          子块的子块由 descendants 里各自的 children 字段表达，
+          若把非第一级块也写进 children_id 会返回 1770006。
+        - descendants 必须包含整棵子树（含表格单元格等深层块），
+          且每个块都要带 block_id、block_type 与 children。
+        - index=-1 表示追加到末尾。
+        """
+        by_id = {b.get("block_id"): b for b in blocks if isinstance(b, dict)}
+        top_ids = [bid for bid in first_level_ids if bid in by_id]
+
+        # descendants 需覆盖整棵子树：从顶层出发按 children 递归收集
+        collected = []
+        seen = set()
+        stack = list(top_ids)
+        while stack:
+            bid = stack.pop(0)
+            if bid in seen or bid not in by_id:
+                continue
+            seen.add(bid)
+            block = by_id[bid]
+            collected.append(block)
+            for child_id in block.get("children") or []:
+                if child_id not in seen:
+                    stack.append(child_id)
+
+        # 兜底：未被顶层引用但存在的块（避免丢内容）
+        for bid, block in by_id.items():
+            if bid not in seen:
+                collected.append(block)
+
+        # 每个块只保留接口接受的字段，去掉服务端返回的只读属性
+        cleaned = []
+        for block in collected:
+            item = {k: v for k, v in block.items()
+                    if k not in ("parent_id", "comment_ids")}
+            table = item.get("table")
+            if isinstance(table, dict):
+                item["table"] = {k: v for k, v in table.items() if k != "merge_info"}
+            cleaned.append(item)
+
+        return cleaned, top_ids
+
     def add_descendant_blocks(self, doc_id, blocks, first_level_ids):
         """用 descendants 接口把转换得到的块树插入文档。
 
@@ -252,15 +299,36 @@ class FeishuClient:
         if not blocks:
             return 0
 
-        self._sanitize_blocks(blocks)
         url = f"{BASE_URL}/docx/v1/documents/{doc_id}/blocks/{doc_id}/descendant"
         inserted = 0
 
-        for start in range(0, len(blocks), DESCENDANTS_BATCH):
-            batch = blocks[start:start + DESCENDANTS_BATCH]
-            batch_ids = {b.get("block_id") for b in batch if isinstance(b, dict)}
-            # 顶层块 ID 里只保留落在本批内的，避免引用不存在的块
-            children_id = [bid for bid in first_level_ids if bid in batch_ids]
+        # 按顶层块分批：每批携带自己这棵完整子树
+        by_id = {b.get("block_id"): b for b in blocks if isinstance(b, dict)}
+        top_ids = [bid for bid in first_level_ids if bid in by_id]
+        if not top_ids:
+            print("  [飞书][警告] 无有效顶层块 ID，跳过插入")
+            return 0
+
+        batch_top = []
+        batch_count = 0
+        batches = []
+        for bid in top_ids:
+            subtree = self._collect_subtree(blocks, by_id, bid)
+            if batch_count + len(subtree) > DESCENDANTS_BATCH and batch_top:
+                batches.append(batch_top)
+                batch_top = []
+                batch_count = 0
+            batch_top.append(bid)
+            batch_count += len(subtree)
+        if batch_top:
+            batches.append(batch_top)
+
+        for idx, top_batch in enumerate(batches):
+            # 收集本批所有顶层块对应的子树
+            batch_blocks = []
+            for bid in top_batch:
+                batch_blocks.extend(self._collect_subtree(blocks, by_id, bid))
+            descendants, children_id = self._build_descendant_payload(batch_blocks, top_batch)
             if not children_id:
                 continue
             try:
@@ -268,17 +336,38 @@ class FeishuClient:
                     url,
                     headers=self._headers(),
                     params={"document_revision_id": -1},
-                    json={"index": -1, "children_id": children_id, "descendants": batch},
+                    json={"index": -1, "children_id": children_id, "descendants": descendants},
                 )
                 data = resp.json()
                 if data.get("code") != 0:
-                    print(f"  [飞书] 插入块失败(批 {start}): code={data.get('code')} msg={data.get('msg')}")
+                    print(f"  [飞书] 插入块失败(批 {idx}): code={data.get('code')} msg={data.get('msg')}")
+                    if idx == 0:
+                        print(f"        children_id={children_id[:5]} 块数={len(descendants)}")
+                        print(f"        首块={json.dumps(descendants[0], ensure_ascii=False)[:500]}")
                     continue
                 inserted += len(children_id)
             except Exception as e:
-                print(f"  [飞书] 插入块异常(批 {start}): {type(e).__name__}: {e}")
+                print(f"  [飞书] 插入块异常(批 {idx}): {type(e).__name__}: {e}")
 
         return inserted
+
+    @staticmethod
+    def _collect_subtree(blocks, by_id, root_id):
+        """从 root_id 出发收集整棵子树（含深层块）"""
+        out = []
+        seen = set()
+        stack = [root_id]
+        while stack:
+            bid = stack.pop(0)
+            if bid in seen or bid not in by_id:
+                continue
+            seen.add(bid)
+            block = by_id[bid]
+            out.append(block)
+            for child_id in block.get("children") or []:
+                if child_id not in seen:
+                    stack.append(child_id)
+        return out
 
     def write_markdown(self, doc_id, markdown_text):
         """把 Markdown 文本写入文档（走官方转换接口）。

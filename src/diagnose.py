@@ -10,6 +10,7 @@
 """
 import os
 import sys
+import json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -86,6 +87,11 @@ def check_markdown_convert(client, doc_id) -> bool:
         return False
 
     print(f"  OK    转换成功: {len(blocks)} 个块, {len(first_level_ids)} 个顶层块")
+    print(f"        first_level_block_ids = {first_level_ids}")
+    for b in blocks[:6]:
+        print(f"        块: id={b.get('block_id')} type={b.get('block_type')} "
+              f"children={b.get('children')} keys={[k for k in b.keys()]}")
+    print(f"        原始首块: {json.dumps(blocks[0], ensure_ascii=False)[:600] if blocks else '(空)'}")
 
     # 关键判据：行内格式必须被解析成 text_element_style，而不是原样留在文本里
     raw_markers = 0
