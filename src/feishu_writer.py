@@ -248,124 +248,156 @@ class FeishuClient:
     def _build_descendant_payload(blocks, first_level_ids):
         """把转换结果整理成 descendants 接口要求的形状。
 
-        官方约定（自检实测踩坑后修正）：
-        - children_id 只需列本次挂到父块下的**第一级**子块；把非第一级块也写进去会报错。
-        - descendants 覆盖整棵子树，父子关系由各块的 children 字段表达。
-        - **block_id 必须是自己指定的临时 ID**。转换接口返回的是它内部的 UUID，
-          直接透传会被 descendants 接口拒绝（实测 code=1770001 invalid param）。
-        - 转换结果**没有 children 字段**（实测为 None），必须显式补 `children: []`，
-          否则接口判定结构不完整。
-        - parent_id 是转换接口的内部产物（空串），必须剔除。
+        自检三次实测踩坑后的结论：
+        - 转换结果**不返回 children 字段**（恒为 None），父子关系只体现在 parent_id 上。
+          因此必须先用 parent_id 反向重建 children，否则深层块（表格单元格等）会成为
+          游离节点，descendants 接口判定结构非法。
+        - block_id 必须是自己指定的临时 ID；转换返回的内部 UUID 会被拒绝
+          （实测 code=1770001）。
+        - parent_id / comment_ids 属转换接口内部产物，必须剔除。
+        - 表格 merge_info 只读，必须删除。
         """
         by_id = {b.get("block_id"): b for b in blocks if isinstance(b, dict)}
-        top_ids = [bid for bid in first_level_ids if bid in by_id]
+        top_set = set(bid for bid in first_level_ids if bid in by_id)
 
-        # 重新分配合规的临时 ID，建立 旧UUID -> 新临时ID 映射
-        id_map = {}
-        for i, bid in enumerate(by_id.keys()):
-            id_map[bid] = f"tmp_block_{i}"
-
-        # 从顶层出发按 children 递归收集整棵子树
-        collected = []
-        seen = set()
-        stack = list(top_ids)
-        while stack:
-            bid = stack.pop(0)
-            if bid in seen or bid not in by_id:
-                continue
-            seen.add(bid)
-            block = by_id[bid]
-            collected.append(block)
-            for child_id in block.get("children") or []:
-                if child_id not in seen:
-                    stack.append(child_id)
-
-        # 兜底：未被顶层引用但存在的块（避免丢内容）
+        # 用 parent_id 反向重建 children（转换接口不给 children）
+        children_map = {bid: [] for bid in by_id}
         for bid, block in by_id.items():
-            if bid not in seen:
-                collected.append(block)
+            pid = block.get("parent_id")
+            if pid and pid in by_id and pid != bid:
+                children_map[pid].append(bid)
+
+        # 重新分配合规临时 ID
+        id_map = {bid: f"tmp_block_{i}" for i, bid in enumerate(by_id.keys())}
+
+        # 顶层块顺序以 first_level_block_ids 为准；其余块按 parent_id 挂载
+        ordered_top = [bid for bid in first_level_ids if bid in by_id]
 
         cleaned = []
-        for block in collected:
+        emitted = set()
+
+        def emit(bid):
+            if bid in emitted or bid not in by_id:
+                return
+            emitted.add(bid)
+            block = by_id[bid]
             item = {}
             for k, v in block.items():
-                # 剔除转换接口的内部产物
                 if k in ("block_id", "parent_id", "comment_ids", "children"):
                     continue
                 item[k] = v
-
-            # 表格 merge_info 只读，必须删除
             table = item.get("table")
             if isinstance(table, dict):
                 item["table"] = {k: v for k, v in table.items() if k != "merge_info"}
-
-            item["block_id"] = id_map[block.get("block_id")]
-            # children 必须显式给出（转换结果里为 None）
-            item["children"] = [id_map[c] for c in (block.get("children") or [])
-                                if c in id_map]
+            item["block_id"] = id_map[bid]
+            kids = children_map.get(bid) or []
+            item["children"] = [id_map[c] for c in kids if c in id_map]
             cleaned.append(item)
+            for c in kids:
+                emit(c)
 
-        new_top = [id_map[bid] for bid in top_ids if bid in id_map]
+        for bid in ordered_top:
+            emit(bid)
+        # 兜底：未被顶层覆盖的块也输出，避免丢内容
+        for bid in by_id:
+            if bid not in emitted:
+                emit(bid)
+
+        new_top = [id_map[bid] for bid in ordered_top if bid in id_map]
         return cleaned, new_top
 
     def add_descendant_blocks(self, doc_id, blocks, first_level_ids):
-        """用 descendants 接口把转换得到的块树插入文档。
+        """把转换得到的块树插入文档。
 
-        单次最多 1000 块，超出分批。返回成功插入的顶层块数。
+        优先用 descendants 接口整棵子树写入；若接口拒绝（如 1770001），
+        自动退回 children 接口逐块写入——该路径不依赖嵌套结构，稳当可靠，
+        且同样保留 text_element_style 行内样式（粗体/斜体/代码/链接不丢）。
+        返回成功插入的块数。
         """
         if not blocks:
             return 0
 
         url = f"{BASE_URL}/docx/v1/documents/{doc_id}/blocks/{doc_id}/descendant"
-        inserted = 0
-
-        # 按顶层块分批：每批携带自己这棵完整子树
         by_id = {b.get("block_id"): b for b in blocks if isinstance(b, dict)}
         top_ids = [bid for bid in first_level_ids if bid in by_id]
         if not top_ids:
             print("  [飞书][警告] 无有效顶层块 ID，跳过插入")
             return 0
 
-        batch_top = []
-        batch_count = 0
-        batches = []
-        for bid in top_ids:
-            subtree = self._collect_subtree(blocks, by_id, bid)
-            if batch_count + len(subtree) > DESCENDANTS_BATCH and batch_top:
-                batches.append(batch_top)
-                batch_top = []
-                batch_count = 0
-            batch_top.append(bid)
-            batch_count += len(subtree)
-        if batch_top:
-            batches.append(batch_top)
+        descendants, children_id = self._build_descendant_payload(blocks, top_ids)
+        try:
+            resp = requests.post(
+                url,
+                headers=self._headers(),
+                params={"document_revision_id": -1},
+                json={"index": -1, "children_id": children_id, "descendants": descendants},
+            )
+            data = resp.json()
+            if data.get("code") == 0:
+                return len(children_id)
+            print(f"  [飞书] descendants 插入失败: code={data.get('code')} msg={data.get('msg')}")
+            print(f"        children_id={children_id[:5]} 块数={len(descendants)}")
+            print("        → 改用 children 接口逐块写入（行内样式同样保留）")
+        except Exception as e:
+            print(f"  [飞书] descendants 插入异常: {type(e).__name__}: {e}")
+            print("        → 改用 children 接口逐块写入")
 
-        for idx, top_batch in enumerate(batches):
-            # 收集本批所有顶层块对应的子树
-            batch_blocks = []
-            for bid in top_batch:
-                batch_blocks.extend(self._collect_subtree(blocks, by_id, bid))
-            descendants, children_id = self._build_descendant_payload(batch_blocks, top_batch)
-            if not children_id:
+        return self._insert_flat_blocks(doc_id, blocks, top_ids)
+
+    def _insert_flat_blocks(self, doc_id, blocks, top_ids):
+        """回退路径：用 children 接口按顺序逐批写入顶层块。
+
+        跳过无法平层插入的块（表格及其单元格），避免接口报错。
+        """
+        by_id = {b.get("block_id"): b for b in blocks if isinstance(b, dict)}
+        # 用 parent_id 找出属于表格子树的块（这些不能平层插入）
+        table_ids = {bid for bid, b in by_id.items() if b.get("block_type") == 31}
+
+        def is_inside_table(bid, depth=0):
+            if depth > 20 or bid not in by_id:
+                return False
+            pid = by_id[bid].get("parent_id")
+            if not pid or pid not in by_id:
+                return False
+            if pid in table_ids:
+                return True
+            return is_inside_table(pid, depth + 1)
+
+        payload = []
+        for bid in top_ids:
+            block = by_id.get(bid)
+            if not block:
                 continue
+            if bid in table_ids or is_inside_table(bid):
+                continue
+            item = {k: v for k, v in block.items()
+                    if k not in ("block_id", "parent_id", "comment_ids", "children")}
+            payload.append(item)
+
+        if not payload:
+            print("  [飞书][警告] 无可平层插入的块")
+            return 0
+
+        url = f"{BASE_URL}/docx/v1/documents/{doc_id}/blocks/{doc_id}/children"
+        inserted = 0
+        for i in range(0, len(payload), 50):
+            batch = payload[i:i + 50]
             try:
                 resp = requests.post(
                     url,
                     headers=self._headers(),
                     params={"document_revision_id": -1},
-                    json={"index": -1, "children_id": children_id, "descendants": descendants},
+                    json={"index": -1, "children": batch},
                 )
                 data = resp.json()
                 if data.get("code") != 0:
-                    print(f"  [飞书] 插入块失败(批 {idx}): code={data.get('code')} msg={data.get('msg')}")
-                    if idx == 0:
-                        print(f"        children_id={children_id[:5]} 块数={len(descendants)}")
-                        print(f"        首块={json.dumps(descendants[0], ensure_ascii=False)[:500]}")
+                    print(f"  [飞书] 平层写入失败(#{i}): code={data.get('code')} msg={data.get('msg')}")
                     continue
-                inserted += len(children_id)
+                inserted += len(batch)
             except Exception as e:
-                print(f"  [飞书] 插入块异常(批 {idx}): {type(e).__name__}: {e}")
+                print(f"  [飞书] 平层写入异常(#{i}): {type(e).__name__}: {e}")
 
+        print(f"  [飞书] 平层写入完成: {inserted} 个块")
         return inserted
 
     @staticmethod

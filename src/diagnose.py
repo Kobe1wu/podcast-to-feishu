@@ -117,10 +117,38 @@ def check_markdown_convert(client, doc_id) -> bool:
 
     try:
         n = client.add_descendant_blocks(doc_id, blocks, first_level_ids)
-        print(f"  OK    已插入文档 {n} 个顶层块")
     except Exception as e:
         print(f"  ✗     插入失败: {e}")
         return False
+
+    if n <= 0:
+        print(f"  ✗     插入 0 个块 —— 文档实际是空的，格式问题未解决")
+        return False
+    print(f"  OK    已插入文档 {n} 个块")
+
+    # 读回文档，确认真实写入内容
+    try:
+        r = requests.get(f"{BASE_URL}/docx/v1/documents/{doc_id}/blocks?page_size=200",
+                         headers=client._headers(), timeout=30)
+        d = r.json()
+        items = (d.get("data") or {}).get("items") or []
+        print(f"        读回文档共 {len(items)} 个块")
+        leftover = 0
+        for b in items:
+            for key in ("text", "heading1", "heading2", "heading3", "heading4",
+                        "bullet", "ordered", "quote", "code"):
+                body = b.get(key)
+                if not isinstance(body, dict):
+                    continue
+                for el in body.get("elements") or []:
+                    c = (el.get("text_run") or {}).get("content") or ""
+                    leftover += c.count("**") + c.count("~~")
+        print(f"        读回后残留 Markdown 标记: {leftover} 处")
+        if leftover:
+            print("  ✗     文档里仍有 ** 之类标记，格式未正确渲染")
+            return False
+    except Exception as e:
+        print(f"  !     读回校验异常（不影响写入结果）: {e}")
 
     return raw_markers == 0
 
