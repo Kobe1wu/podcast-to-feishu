@@ -1,9 +1,15 @@
 """
 飞书文档写入模块
 创建文档后自动设置共享权限，文档直接出现在你的飞书里
+
+内容写入采用飞书官方 Markdown→Block 转换接口（/docx/v1/documents/blocks/convert），
+由飞书服务端原生解析 Markdown，行内格式（**粗体**、*斜体*、`代码`、~~删除线~~、[链接](url)）
+与块级结构（多级标题、列表、引用、代码块、表格、待办）均可正确渲染。
+转换不可用时自动回退到内置的手写解析器，保证文档仍能生成。
 """
 import json
 import os
+import re
 import requests
 import time
 
@@ -21,6 +27,12 @@ BLOCK_BULLET = 12
 BLOCK_ORDERED = 13
 BLOCK_QUOTE = 15
 BLOCK_DIVIDER = 22
+
+# 官方转换接口单次内容上限 10485760 字符；留出余量按 200 万字符分片
+CONVERT_MAX_CHARS = 2_000_000
+
+# descendants 接口单次最多插入 1000 块；留余量按 800 一批
+DESCENDANTS_BATCH = 800
 
 
 class FeishuClient:
@@ -180,6 +192,134 @@ class FeishuClient:
             print(f"  [飞书] 消息推送异常: {type(e).__name__}: {e}")
             return False
 
+    # ------------------------------------------------------------------
+    # 官方 Markdown → Block 转换
+    # ------------------------------------------------------------------
+
+    def convert_markdown(self, markdown_text):
+        """调用飞书官方接口把 Markdown 转为文档块。
+
+        返回 (blocks, first_level_block_ids)。
+        注意：data.blocks 的数组顺序不保证与文档顺序一致，必须按
+        first_level_block_ids 重排，否则插入后内容顺序会错乱。
+        """
+        url = f"{BASE_URL}/docx/v1/documents/blocks/convert"
+        resp = requests.post(url, headers=self._headers(), json={
+            "content_type": "markdown",
+            "content": markdown_text,
+        })
+        data = resp.json()
+        if data.get("code") != 0:
+            raise Exception(f"Markdown 转换失败: code={data.get('code')} msg={data.get('msg')}")
+
+        payload = data.get("data") or {}
+        blocks = payload.get("blocks") or []
+        first_level_ids = payload.get("first_level_block_ids") or []
+
+        # 按 first_level_block_ids 恢复顶层顺序（数组本身顺序不可靠）
+        if first_level_ids:
+            by_id = {b.get("block_id"): b for b in blocks if isinstance(b, dict)}
+            ordered = [by_id[bid] for bid in first_level_ids if bid in by_id]
+            # 未被列出的块不能丢，追加在后面以防内容缺失
+            listed = set(first_level_ids)
+            rest = [b for b in blocks
+                    if isinstance(b, dict) and b.get("block_id") not in listed]
+            blocks = ordered + rest
+
+        return blocks, first_level_ids
+
+    @staticmethod
+    def _sanitize_blocks(blocks):
+        """插入前清理只读字段。
+
+        Table 块的 merge_info 是只读属性，传给 descendants 接口会直接报错，
+        因此必须删除。parent_id 由服务端维护，传入可能冲突。
+        """
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            table = block.get("table")
+            if isinstance(table, dict) and "merge_info" in table:
+                del table["merge_info"]
+            block.pop("parent_id", None)
+        return blocks
+
+    def add_descendant_blocks(self, doc_id, blocks, first_level_ids):
+        """用 descendants 接口把转换得到的块树插入文档。
+
+        单次最多 1000 块，超出分批。返回成功插入的顶层块数。
+        """
+        if not blocks:
+            return 0
+
+        self._sanitize_blocks(blocks)
+        url = f"{BASE_URL}/docx/v1/documents/{doc_id}/blocks/{doc_id}/descendant"
+        inserted = 0
+
+        for start in range(0, len(blocks), DESCENDANTS_BATCH):
+            batch = blocks[start:start + DESCENDANTS_BATCH]
+            batch_ids = {b.get("block_id") for b in batch if isinstance(b, dict)}
+            # 顶层块 ID 里只保留落在本批内的，避免引用不存在的块
+            children_id = [bid for bid in first_level_ids if bid in batch_ids]
+            if not children_id:
+                continue
+            try:
+                resp = requests.post(
+                    url,
+                    headers=self._headers(),
+                    params={"document_revision_id": -1},
+                    json={"index": -1, "children_id": children_id, "descendants": batch},
+                )
+                data = resp.json()
+                if data.get("code") != 0:
+                    print(f"  [飞书] 插入块失败(批 {start}): code={data.get('code')} msg={data.get('msg')}")
+                    continue
+                inserted += len(children_id)
+            except Exception as e:
+                print(f"  [飞书] 插入块异常(批 {start}): {type(e).__name__}: {e}")
+
+        return inserted
+
+    def write_markdown(self, doc_id, markdown_text):
+        """把 Markdown 文本写入文档（走官方转换接口）。
+
+        超长内容按 CONVERT_MAX_CHARS 分片分别转换并追加，避免触发接口上限。
+        """
+        if not markdown_text or not markdown_text.strip():
+            return
+
+        chunks = []
+        if len(markdown_text) <= CONVERT_MAX_CHARS:
+            chunks = [markdown_text]
+        else:
+            # 按段落边界切分，避免把表格/代码块拦腰截断
+            remaining = markdown_text
+            while remaining:
+                if len(remaining) <= CONVERT_MAX_CHARS:
+                    chunks.append(remaining)
+                    break
+                cut = remaining.rfind("\n\n", 0, CONVERT_MAX_CHARS)
+                if cut <= 0:
+                    cut = remaining.rfind("\n", 0, CONVERT_MAX_CHARS)
+                if cut <= 0:
+                    cut = CONVERT_MAX_CHARS
+                chunks.append(remaining[:cut])
+                remaining = remaining[cut:].lstrip("\n")
+
+        total_blocks = 0
+        for idx, chunk in enumerate(chunks, 1):
+            blocks, first_level_ids = self.convert_markdown(chunk)
+            n = self.add_descendant_blocks(doc_id, blocks, first_level_ids)
+            total_blocks += n
+            if len(chunks) > 1:
+                print(f"  [飞书] 分片 {idx}/{len(chunks)} 写入 {n} 个顶层块")
+
+        print(f"  [飞书] Markdown 已写入，共 {total_blocks} 个顶层块")
+
+    # ------------------------------------------------------------------
+    # 回退：手写解析器（仅在官方转换接口不可用时使用）
+    # ------------------------------------------------------------------
+
     def _build_block(self, text, block_type):
         """构建飞书文档块"""
         if block_type == BLOCK_DIVIDER:
@@ -209,45 +349,96 @@ class FeishuClient:
             if data.get("code") != 0:
                 print(f"  [飞书] 写入块失败(#{i}): {data.get('msg', str(data)[:150])}")
 
-    def write_podcast_note(self, title, summary_text, full_transcript=None,
-                           podcast_name="", episode_link=""):
-        doc_id = self.create_document(f"{podcast_name} - {title}")
-
+    def _markdown_to_plain_blocks(self, summary_text):
+        """回退用：极简 Markdown → 块列表（仅识别行首标记，不处理行内格式）"""
         blocks = []
-        blocks.append((f"来源播客: {podcast_name}", BLOCK_TEXT))
-        if episode_link:
-            blocks.append((f"原文链接: {episode_link}", BLOCK_TEXT))
-        blocks.append(("", BLOCK_DIVIDER))
-
         for line in summary_text.split("\n"):
             line = line.strip()
             if not line:
                 continue
-            if line.startswith("## ") or line.startswith("### "):
+            if line.startswith("#### "):
+                blocks.append((line[5:].strip(), BLOCK_H3))
+            elif line.startswith("## ") or line.startswith("### "):
                 blocks.append((line.split(" ", 1)[1].strip(), BLOCK_H2))
             elif line.startswith("# "):
                 blocks.append((line.split(" ", 1)[1].strip(), BLOCK_H1))
+            elif line in ("---", "***", "___"):
+                blocks.append(("", BLOCK_DIVIDER))
             elif line.startswith("> "):
                 blocks.append((line[2:].strip(), BLOCK_QUOTE))
             elif line.startswith("- ") or line.startswith("* "):
                 blocks.append((line[2:].strip(), BLOCK_BULLET))
-            elif len(line) > 2 and line[0].isdigit() and ". " in line[:4]:
-                blocks.append((line.split(". ", 1)[1], BLOCK_ORDERED))
             else:
-                blocks.append((line, BLOCK_TEXT))
+                m = re.match(r"^(\d{1,3})[.)]\s+(.*)$", line)
+                if m:
+                    blocks.append((m.group(2).strip(), BLOCK_ORDERED))
+                else:
+                    blocks.append((line, BLOCK_TEXT))
+        return blocks
 
-        print(f"  [飞书] 总结块数: {len(blocks)}")
+    # ------------------------------------------------------------------
+    # 对外主入口
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _build_markdown(summary_text, full_transcript, podcast_name, episode_link):
+        """把总结与文字稿拼成一份完整 Markdown，交给飞书原生解析。"""
+        parts = []
+        if podcast_name:
+            parts.append(f"**来源播客**：{podcast_name}")
+        if episode_link:
+            parts.append(f"**原文链接**：[{episode_link}]({episode_link})")
+        parts.append("---")
+        if summary_text:
+            parts.append(summary_text)
 
         if full_transcript:
-            blocks.append(("完整文字稿", BLOCK_H2))
-            blocks.append(("", BLOCK_DIVIDER))
-            for i in range(0, len(full_transcript), 4000):
-                chunk = full_transcript[i:i+4000]
-                if chunk.strip():
-                    blocks.append((chunk, BLOCK_TEXT))
-            print(f"  [飞书] 总块数: {len(blocks)}, 文字稿: {len(full_transcript)} 字")
+            parts.append("## 完整文字稿")
+            parts.append("---")
+            # 按空行分段，避免超长单段触发飞书单段 10 万字符上限
+            for para in re.split(r"\n{2,}", full_transcript):
+                para = para.strip()
+                if para:
+                    parts.append(para)
+        return "\n\n".join(parts)
 
-        self.add_blocks(doc_id, doc_id, blocks)
+    def write_podcast_note(self, title, summary_text, full_transcript=None,
+                           podcast_name="", episode_link=""):
+        doc_id = self.create_document(f"{podcast_name} - {title}")
+
+        markdown = self._build_markdown(
+            summary_text, full_transcript, podcast_name, episode_link
+        )
+
+        converted_ok = False
+        try:
+            self.write_markdown(doc_id, markdown)
+            converted_ok = True
+        except Exception as e:
+            print(f"  [飞书][警告] 官方 Markdown 转换不可用: {type(e).__name__}: {e}")
+            print("        → 回退到内置手写解析器（行内格式如 **粗体** 会原样显示）")
+            print("        → 需在飞书开放平台开通『文本内容转换为云文档块』权限并发布新版本")
+
+        if not converted_ok:
+            blocks = []
+            if podcast_name:
+                blocks.append((f"来源播客: {podcast_name}", BLOCK_TEXT))
+            if episode_link:
+                blocks.append((f"原文链接: {episode_link}", BLOCK_TEXT))
+            blocks.append(("", BLOCK_DIVIDER))
+            blocks.extend(self._markdown_to_plain_blocks(summary_text))
+
+            if full_transcript:
+                blocks.append(("完整文字稿", BLOCK_H2))
+                blocks.append(("", BLOCK_DIVIDER))
+                for i in range(0, len(full_transcript), 4000):
+                    chunk = full_transcript[i:i+4000]
+                    if chunk.strip():
+                        blocks.append((chunk, BLOCK_TEXT))
+
+            print(f"  [飞书] 回退写入，总块数: {len(blocks)}")
+            self.add_blocks(doc_id, doc_id, blocks)
+
         self.set_public_sharing(doc_id)
 
         # 把你本人加为协作者，文档出现在你的飞书“与我共享”并推送通知（手机端可直接打开）

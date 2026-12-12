@@ -50,6 +50,75 @@ def get_token(client) -> bool:
         return False
 
 
+# 自检用 Markdown：覆盖行内格式与块级结构，用于验证官方转换接口是否真的解析
+SAMPLE_MARKDOWN = """## 二级标题
+
+### 三级标题
+
+#### 四级标题
+
+正文含 **粗体**、*斜体*、~~删除线~~、`行内代码` 与 [链接文字](https://open.feishu.cn)。
+
+- 无序列表项 **含粗体**
+- 另一项
+
+1. 有序列表第一项
+2. 有序列表第二项
+
+> 引用块内容
+
+---
+
+| 列A | 列B |
+|-----|-----|
+| 1   | 2   |
+"""
+
+
+def check_markdown_convert(client, doc_id) -> bool:
+    """验证官方 Markdown→Block 转换接口是否可用且正确解析行内格式。"""
+    print("\n[4.8/5] 测试 Markdown → Block 官方转换接口")
+    try:
+        blocks, first_level_ids = client.convert_markdown(SAMPLE_MARKDOWN)
+    except Exception as e:
+        print(f"  ✗     转换失败: {e}")
+        print("        → 需在飞书开放平台开通『文本内容转换为云文档块』权限并发布新版本")
+        return False
+
+    print(f"  OK    转换成功: {len(blocks)} 个块, {len(first_level_ids)} 个顶层块")
+
+    # 关键判据：行内格式必须被解析成 text_element_style，而不是原样留在文本里
+    raw_markers = 0
+    styled = 0
+    for b in blocks:
+        for key in ("text", "heading1", "heading2", "heading3", "heading4",
+                    "bullet", "ordered", "quote", "code"):
+            body = b.get(key)
+            if not isinstance(body, dict):
+                continue
+            for el in body.get("elements") or []:
+                run = el.get("text_run") or {}
+                content = run.get("content") or ""
+                raw_markers += content.count("**") + content.count("~~")
+                style = run.get("text_element_style") or {}
+                if style.get("bold") or style.get("italic") or style.get("strikethrough") \
+                        or style.get("inline_code") or style.get("link"):
+                    styled += 1
+
+    print(f"        行内样式已应用 {styled} 处; 残留 Markdown 标记 {raw_markers} 处")
+    if raw_markers:
+        print("  !     仍有 Markdown 标记残留，说明格式未被正确解析")
+
+    try:
+        n = client.add_descendant_blocks(doc_id, blocks, first_level_ids)
+        print(f"  OK    已插入文档 {n} 个顶层块")
+    except Exception as e:
+        print(f"  ✗     插入失败: {e}")
+        return False
+
+    return raw_markers == 0
+
+
 def try_delete(client, doc_id):
     print("\n[5/5] 清理测试文档")
     try:
@@ -96,10 +165,13 @@ def main():
     open_id = (os.environ.get("FEISHU_USER_OPEN_ID") or "").strip()
     collab_ok = client.add_collaborator(doc_id, open_id) if open_id else False
 
+    # 官方 Markdown 转换通道：验证行内格式（**粗体** 等）是否被正确解析
+    md_ok = check_markdown_convert(client, doc_id)
+
     # 兜底通道：机器人主动发消息（不依赖『与我共享』列表的展示行为）
     msg_ok = False
     if open_id:
-        print("\n[4.5/5] 测试机器人消息推送（兜底通道）")
+        print("\n[4.9/5] 测试机器人消息推送（兜底通道）")
         msg_ok = client.send_message(open_id, "自检：文档可见性验证",
                                      f"https://bytedance.feishu.cn/docx/{doc_id}")
 
@@ -129,7 +201,16 @@ def main():
         print("  → 若报错含 invalid member / user not exist：FEISHU_USER_OPEN_ID 值不对，重新获取。")
     print(f"\n明细: 共享权限={'OK' if share_ok else '失败'}  "
           f"协作者={'OK' if collab_ok else '失败'}  "
-          f"消息推送={'OK' if msg_ok else '失败'}")
+          f"消息推送={'OK' if msg_ok else '失败'}  "
+          f"Markdown转换={'OK' if md_ok else '失败'}")
+
+    if not md_ok:
+        print("\n关于 Markdown 转换:")
+        print("  → 未开通时流水线会自动回退到内置解析器，文档仍会生成，")
+        print("     但 **粗体** 这类行内格式会原样显示（就是你之前看到的多余标点）。")
+        print("  → 去飞书开放平台给应用勾选『文本内容转换为云文档块』权限，")
+        print("     然后【创建并发布新版本】，权限才会生效。")
+
     print("=" * 64)
 
     try_delete(client, doc_id)
