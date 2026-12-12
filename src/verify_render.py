@@ -28,9 +28,9 @@ SAMPLE_NOTE = """## 本期概要
 ## 核心观点
 
 - **观点一**：工具不是瓶颈，流程定义才是。嘉宾用两周时间验证了这一点。
-- **观点二**：缓存命中率直接决定成本结构，`*缓存命中*` 比未命中便宜约 50 倍。
+- **观点二**：缓存命中率直接决定成本结构，*缓存命中* 比未命中便宜约 50 倍。
 - 观点三：自动化要留人工兜底通道，避免失败时静默丢数据。
-- 观点四：`~~早期方案~~` 已被替换为更简单的实现。
+- 观点四：~~早期方案~~ 已被替换为更简单的实现。
 
 ## 关键金句
 
@@ -109,7 +109,10 @@ def dump_doc(client, doc_id):
                     marks.append("码")
                 if style.get("link"):
                     marks.append("链")
-                leftover += content.count("**") + content.count("~~") + content.count("`")
+                # 行内代码内的内容按 Markdown 规范不再解析，其中的 * / ~~ 属正常保留，
+                # 因此不计入"残留标记"（否则会误判为渲染失败）。
+                if not style.get("inline_code"):
+                    leftover += content.count("**") + content.count("~~") + content.count("`")
                 if marks:
                     styled_total += 1
                 parts.append(f"[{'/'.join(marks)}]{content}" if marks else content)
