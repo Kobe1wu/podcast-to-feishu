@@ -248,18 +248,24 @@ class FeishuClient:
     def _build_descendant_payload(blocks, first_level_ids):
         """把转换结果整理成 descendants 接口要求的形状。
 
-        官方约定：
-        - children_id 只需列出本次挂到父块下的**第一级**子块；
-          子块的子块由 descendants 里各自的 children 字段表达，
-          若把非第一级块也写进 children_id 会返回 1770006。
-        - descendants 必须包含整棵子树（含表格单元格等深层块），
-          且每个块都要带 block_id、block_type 与 children。
-        - index=-1 表示追加到末尾。
+        官方约定（自检实测踩坑后修正）：
+        - children_id 只需列本次挂到父块下的**第一级**子块；把非第一级块也写进去会报错。
+        - descendants 覆盖整棵子树，父子关系由各块的 children 字段表达。
+        - **block_id 必须是自己指定的临时 ID**。转换接口返回的是它内部的 UUID，
+          直接透传会被 descendants 接口拒绝（实测 code=1770001 invalid param）。
+        - 转换结果**没有 children 字段**（实测为 None），必须显式补 `children: []`，
+          否则接口判定结构不完整。
+        - parent_id 是转换接口的内部产物（空串），必须剔除。
         """
         by_id = {b.get("block_id"): b for b in blocks if isinstance(b, dict)}
         top_ids = [bid for bid in first_level_ids if bid in by_id]
 
-        # descendants 需覆盖整棵子树：从顶层出发按 children 递归收集
+        # 重新分配合规的临时 ID，建立 旧UUID -> 新临时ID 映射
+        id_map = {}
+        for i, bid in enumerate(by_id.keys()):
+            id_map[bid] = f"tmp_block_{i}"
+
+        # 从顶层出发按 children 递归收集整棵子树
         collected = []
         seen = set()
         stack = list(top_ids)
@@ -279,17 +285,28 @@ class FeishuClient:
             if bid not in seen:
                 collected.append(block)
 
-        # 每个块只保留接口接受的字段，去掉服务端返回的只读属性
         cleaned = []
         for block in collected:
-            item = {k: v for k, v in block.items()
-                    if k not in ("parent_id", "comment_ids")}
+            item = {}
+            for k, v in block.items():
+                # 剔除转换接口的内部产物
+                if k in ("block_id", "parent_id", "comment_ids", "children"):
+                    continue
+                item[k] = v
+
+            # 表格 merge_info 只读，必须删除
             table = item.get("table")
             if isinstance(table, dict):
                 item["table"] = {k: v for k, v in table.items() if k != "merge_info"}
+
+            item["block_id"] = id_map[block.get("block_id")]
+            # children 必须显式给出（转换结果里为 None）
+            item["children"] = [id_map[c] for c in (block.get("children") or [])
+                                if c in id_map]
             cleaned.append(item)
 
-        return cleaned, top_ids
+        new_top = [id_map[bid] for bid in top_ids if bid in id_map]
+        return cleaned, new_top
 
     def add_descendant_blocks(self, doc_id, blocks, first_level_ids):
         """用 descendants 接口把转换得到的块树插入文档。
