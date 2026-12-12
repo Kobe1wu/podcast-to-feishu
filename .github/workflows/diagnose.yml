@@ -15,6 +15,7 @@ on:
       - 'src/diagnose.py'
       - 'src/feishu_writer.py'
       - 'src/probe_audio.py'
+      - 'src/verify_render.py'
   workflow_dispatch:
 
 concurrency:
