@@ -58,6 +58,15 @@ jobs:
           python src/diagnose.py 2>&1 | tee DIAGNOSE_RESULT.md
           exit 0
 
+      - name: Markdown 渲染验证（生成保留文档供目视确认）
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_USER_OPEN_ID: ${{ secrets.FEISHU_USER_OPEN_ID }}
+        run: |
+          python src/verify_render.py 2>&1 | tee VERIFY_RESULT.md
+          exit 0
+
       - name: 提交诊断结果
         run: |
           git config user.name github-actions
@@ -67,6 +76,6 @@ jobs:
             echo "结果与上次一致，跳过提交"
             exit 0
           fi
-          git commit -m "chore: 诊断结果（音频链路 + 飞书可见性）"
+          git commit -m "chore: 诊断结果（音频链路 + 飞书可见性 + 渲染验证）"
           git pull --rebase origin main || true
           git push origin HEAD:main

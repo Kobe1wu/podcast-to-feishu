@@ -6,13 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: '运行模式（diagnose = 只做飞书权限自检，不处理播客）'
+        description: '运行模式（diagnose = 飞书权限自检；verify = 生成格式验证文档）'
         required: false
         default: 'normal'
         type: choice
         options:
           - normal
           - diagnose
+          - verify
 
 concurrency:
   group: podcast-check
@@ -40,7 +41,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: 运行播客检查脚本
-        if: ${{ github.event.inputs.mode != 'diagnose' }}
+        if: ${{ github.event.inputs.mode == '' || github.event.inputs.mode == 'normal' }}
         env:
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
@@ -57,6 +58,14 @@ jobs:
           FEISHU_USER_OPEN_ID: ${{ secrets.FEISHU_USER_OPEN_ID }}
         run: python src/diagnose.py
 
+      - name: Markdown 渲染验证（生成保留文档供目视确认）
+        if: ${{ github.event.inputs.mode == 'verify' }}
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_USER_OPEN_ID: ${{ secrets.FEISHU_USER_OPEN_ID }}
+        run: python src/verify_render.py 2>&1 | tee VERIFY_RESULT.md
+
       - name: 提交处理状态
         if: always()
         run: |
@@ -64,4 +73,14 @@ jobs:
           git config user.email github-actions@github.com
           git add state.json
           git diff --staged --quiet || git commit -m "chore: update state"
+          git push
+
+      - name: 提交渲染验证结果
+        if: ${{ github.event.inputs.mode == 'verify' }}
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git add VERIFY_RESULT.md
+          git diff --staged --quiet || git commit -m "chore: 渲染验证结果"
+          git pull --rebase origin main || true
           git push
