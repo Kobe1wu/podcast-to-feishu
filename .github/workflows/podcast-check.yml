@@ -3,6 +3,12 @@ name: 播客更新检查
 on:
   schedule:
     - cron: '0 0,12 * * *'
+  # 仅显式触发：推送 .trigger-run 文件即跑一次真实流程（normal 模式，
+  # 会处理新节目并写飞书文档）。刻意不监听 src/*.py，避免改代码时意外
+  # 消耗转写额度并生成多余文档。
+  push:
+    paths:
+      - '.trigger-run'
   workflow_dispatch:
     inputs:
       mode:
