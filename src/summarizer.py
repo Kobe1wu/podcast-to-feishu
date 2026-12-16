@@ -69,7 +69,8 @@ Show Notes：
     print(f"  [总结] 调用 DeepSeek API 生成总结...")
 
     response = client.chat.completions.create(
-        model="deepseek-chat",
+        model="deepseek-flash",
+        extra_body={"thinking": {"type": "disabled"}},
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
